@@ -175,13 +175,21 @@ class ScreenLogin(MDScreen):
         import bcrypt  # Pastikan library bcrypt sudah terinstall
         screen_main = self.screen_manager.get_screen('screen_main')
 
+        mycursor = None
         try:
-            screen_main.exec_reload_database()
-            input_email = self.ids.tx_username.text  # tx_username digunakan untuk input email
-            input_password = self.ids.tx_password.text        
-            
+            input_email = self.ids.tx_username.text.strip()  # tx_username digunakan untuk input email
+            input_password = self.ids.tx_password.text
+
+            if not input_email or not input_password:
+                toast("Email dan password wajib diisi")
+                return
+
+            # exec_reload_database sudah menampilkan toast sendiri kalau gagal
+            if not screen_main.exec_reload_database():
+                return
+
             mycursor = mydb.cursor()
-            # Query samakan dengan aplikasi emisi (tipe_user = '2')
+            # Hanya user head lamp (tipe_user = '3') yang boleh login
             query = "SELECT id, name, email, password, id_sumber FROM web_users WHERE email = %s AND tipe_user = '3'"
 
             mycursor.execute(query, (input_email,))
@@ -193,8 +201,8 @@ class ScreenLogin(MDScreen):
                 db_hashed_password = myresult[3]
                 db_id_sumber = myresult[4]
 
-                # Verifikasi menggunakan Bcrypt
-                if bcrypt.checkpw(input_password.encode('utf-8'), db_hashed_password.encode('utf-8')):
+                # Verifikasi menggunakan Bcrypt (password NULL/kosong di DB dianggap tidak cocok)
+                if db_hashed_password and bcrypt.checkpw(input_password.encode('utf-8'), db_hashed_password.encode('utf-8')):
                     toast(f"Berhasil Masuk, Selamat Datang {db_name}")
 
                     # Simpan data ke variabel global
@@ -212,7 +220,14 @@ class ScreenLogin(MDScreen):
 
         except Exception as e:
             Logger.error(f"Login Error: {e}")
-            toast(f"Gagal masuk: {e}")
+            toast("Gagal masuk, periksa koneksi database")
+
+        finally:
+            if mycursor is not None:
+                try:
+                    mycursor.close()
+                except Exception:
+                    pass
 
     def exec_navigate_home(self):
         try:
@@ -331,12 +346,23 @@ class ScreenMain(MDScreen):
 
     def exec_reload_database(self):
         global mydb
+        # Tutup koneksi lama dulu supaya koneksi tidak menumpuk di server MySQL
+        old_db = globals().get('mydb')
+        if old_db is not None:
+            try:
+                old_db.close()
+            except Exception:
+                pass
+        mydb = None
+
         try:
             mydb = mysql.connector.connect(host = DB_HOST,user = DB_USER,password = DB_PASSWORD, database = DB_NAME)
+            return True
         except Exception as e:
             toast_msg = f'Gagal Menginisiasi Database'
             toast(toast_msg)
-            Logger.error(f"{self.name}: {toast_msg}, {e}") 
+            Logger.error(f"{self.name}: {toast_msg}, {e}")
+            return False
 
     def exec_reload_table(self):
         print("\n--- FUNGSI exec_reload_table (VERSI PERBAIKAN) DIPANGGIL ---")
