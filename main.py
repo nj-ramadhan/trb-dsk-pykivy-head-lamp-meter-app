@@ -1,5 +1,7 @@
 import datetime
 import os, sys, time
+import bisect
+from collections import deque
 import ssl
 ssl._create_default_https_context = ssl._create_unverified_context
 
@@ -22,6 +24,8 @@ Config.set('kivy', 'keyboard_mode', 'system')
 
 from kivy.logger import Logger
 from kivy.clock import Clock
+from kivy.properties import StringProperty
+import hashlib, threading
 from kivy.lang import Builder
 from kivy.core.window import Window
 from kivy.core.text import LabelBase
@@ -60,6 +64,129 @@ config_name = 'config.ini'
 config_full_path = os.path.join(application_path, config_name)
 config = configparser.ConfigParser()
 config.read(config_full_path)
+
+# ------------------------------------------------------------------
+# Kalibrasi intensitas: nilai piksel kamera -> candela
+# ------------------------------------------------------------------
+# Format utama: section [kalibrasi_candela] di config.ini,
+# tiap baris = <candela dari kalibrator> = <nilai piksel mentah kamera>, contoh
+#   [kalibrasi_candela]
+#   9000 = 85.2
+#   10000 = 97.4
+#   12000 = 121.6
+# Di antara dua titik dihitung linear (interpolasi), sehingga tiap titik
+# yang dimasukkan dari kalibrator terbaca persis sama. Di luar rentang
+# titik, garis dua titik ujung diperpanjang (ekstrapolasi).
+# Fallback: slope/intercept (format lama). Kalibrasi lama tanpa
+# intensity_unit berbasis lux dan dikonversi dengan cd = lux x jarak^2.
+DEFAULT_INTENSITY_CAL = {'points': None, 'slope': 1.0, 'intercept': 0.0}
+PIXEL_SATURATION_LEVEL = 250  # rata-rata piksel di atas ini = kamera jenuh, nilai tidak valid
+
+def normalize_calibration_points(points):
+    """Urutkan titik (piksel, cd) dan gabungkan piksel yang sama (cd dirata-rata)."""
+    grouped = {}
+    for px, cd in points:
+        grouped.setdefault(round(float(px), 1), []).append(float(cd))
+    return [(px, sum(cds) / len(cds)) for px, cds in sorted(grouped.items())]
+
+CALIBRATION_POINTS_SECTION = 'kalibrasi_candela'
+
+def format_cd(value):
+    """12000.0 -> '12.000' (format angka Indonesia)."""
+    return f"{value:,.0f}".replace(',', '.')
+
+def write_calibration_points(cfg, points):
+    """Simpan titik kalibrasi ke config: <candela> = <piksel mentah>."""
+    if cfg.has_section(CALIBRATION_POINTS_SECTION):
+        cfg.remove_section(CALIBRATION_POINTS_SECTION)
+    cfg.add_section(CALIBRATION_POINTS_SECTION)
+    for px, cd in points:
+        cfg.set(CALIBRATION_POINTS_SECTION, f"{cd:g}", f"{px:.1f}")
+
+def read_calibration_points(cfg):
+    if not cfg.has_section(CALIBRATION_POINTS_SECTION):
+        return []
+    return normalize_calibration_points(
+        [(float(px), float(cd)) for cd, px in cfg.items(CALIBRATION_POINTS_SECTION)])
+
+def read_intensity_calibration(cfg):
+    """Membaca kalibrasi intensitas dari config. Mengembalikan dict {'points', 'slope', 'intercept'}."""
+    points = read_calibration_points(cfg)
+    if len(points) >= 2:
+        return {'points': points, 'slope': None, 'intercept': None}
+
+    slope = cfg.getfloat('camera_calibration', 'intensity_slope')
+    intercept = cfg.getfloat('camera_calibration', 'intensity_intercept')
+    unit = cfg.get('camera_calibration', 'intensity_unit', fallback='lux').strip().lower()
+    if unit != 'candela':
+        factor = cfg.getfloat('headlamp_settings', 'test_distance_meters', fallback=1.0) ** 2
+        slope, intercept = slope * factor, intercept * factor
+    return {'points': None, 'slope': slope, 'intercept': intercept}
+
+def pixel_to_candela(cal, pixel_value):
+    """Konversi nilai piksel ke candela memakai kalibrasi dari read_intensity_calibration."""
+    points = cal.get('points')
+    if points and len(points) >= 2:
+        xs = [p[0] for p in points]
+        ys = [p[1] for p in points]
+        if pixel_value <= xs[0]:
+            i = 0
+        elif pixel_value >= xs[-1]:
+            i = len(xs) - 2
+        else:
+            i = bisect.bisect_right(xs, pixel_value) - 1
+        x0, x1, y0, y1 = xs[i], xs[i + 1], ys[i], ys[i + 1]
+        cd = y0 + (y1 - y0) * (pixel_value - x0) / (x1 - x0)
+    else:
+        cd = cal['slope'] * pixel_value + cal['intercept']
+    return max(0.0, cd)
+
+# Ukuran ROI (piksel), bisa diatur di config.ini [headlamp_settings]:
+#   search_roi_width / search_roi_height : kotak pencarian sorot lampu (kotak hijau), di tengah gambar
+#   avg_roi_size                         : kotak rata-rata di pusat sorot -> nilai piksel mentah
+# PENTING: mengubah avg_roi_size mengubah nilai piksel mentah -> kalibrasi candela harus diulang.
+DEFAULT_ROI_SETTINGS = {'search_w': 450, 'search_h': 250, 'avg_size': 50}
+BEAM_CORE_RATIO = 0.95  # piksel >= 95% dari nilai terterang dianggap inti sorot
+
+def read_roi_settings(cfg):
+    return {
+        'search_w': cfg.getint('headlamp_settings', 'search_roi_width', fallback=DEFAULT_ROI_SETTINGS['search_w']),
+        'search_h': cfg.getint('headlamp_settings', 'search_roi_height', fallback=DEFAULT_ROI_SETTINGS['search_h']),
+        'avg_size': cfg.getint('headlamp_settings', 'avg_roi_size', fallback=DEFAULT_ROI_SETTINGS['avg_size']),
+    }
+
+def measure_beam_pixel(gray_frame, roi=None):
+    """Cara ukur piksel yang SAMA untuk pengujian dan kalibrasi:
+    1. Di kotak pencarian tengah, cari inti sorot = area yang terangnya >= 95% dari titik terterang.
+    2. Pusat sorot = titik tengah area inti itu (bukan piksel terang pertama, supaya tetap
+       di tengah walau intinya rata/jenuh).
+    3. Nilai piksel mentah = rata-rata kotak avg_size x avg_size di pusat sorot.
+    Mengembalikan (mean_pixel atau None, beam_center, search_rect)."""
+    roi = roi or DEFAULT_ROI_SETTINGS
+    frame_height, frame_width = gray_frame.shape[:2]
+    search_w, search_h, avg_size = roi['search_w'], roi['search_h'], roi['avg_size']
+    roi_x = max(0, int(frame_width / 2 - search_w / 2))
+    roi_y = max(0, int(frame_height / 2 - search_h / 2))
+    roi_x2, roi_y2 = min(roi_x + search_w, frame_width), min(roi_y + search_h, frame_height)
+    search_roi = gray_frame[roi_y:roi_y2, roi_x:roi_x2]
+    search_rect = (roi_x, roi_y, roi_x2, roi_y2)
+    if search_roi.size == 0:
+        return None, None, search_rect
+
+    # Haluskan sedikit agar noise satu-dua piksel tidak dianggap titik terterang
+    blurred = cv2.GaussianBlur(search_roi, (5, 5), 0)
+    _min_val, max_val, _min_loc, max_loc = cv2.minMaxLoc(blurred)
+
+    core_mask = (blurred >= max_val * BEAM_CORE_RATIO).astype(np.uint8)
+    _n, labels, _stats, centroids = cv2.connectedComponentsWithStats(core_mask)
+    core_label = labels[max_loc[1], max_loc[0]]  # area inti yang memuat titik terterang
+    cx, cy = centroids[core_label]
+    beam_x, beam_y = int(round(cx)) + roi_x, int(round(cy)) + roi_y
+
+    ax, ay = max(0, beam_x - avg_size // 2), max(0, beam_y - avg_size // 2)
+    avg_roi = gray_frame[ay:ay + avg_size, ax:ax + avg_size]
+    mean_pixel = cv2.mean(avg_roi)[0] if avg_roi.size > 0 else None
+    return mean_pixel, (beam_x, beam_y), search_rect
 
 ## App Setting
 APP_TITLE = config['app']['APP_TITLE']
@@ -543,7 +670,7 @@ class ScreenHeadlamp(MDScreen):
             self.MAX_DEVIATION_RIGHT_DEG = config.getfloat('headlamp_settings', 'max_deviation_right_deg')
             self.MAX_DEVIATION_LEFT_DEG = config.getfloat('headlamp_settings', 'max_deviation_left_deg')
             self.MAX_VERTICAL_DEVIATION_PERCENT = config.getfloat('headlamp_settings', 'max_vertical_deviation_percent')
-            self.LUX_TO_CANDELA_FACTOR = self.TEST_DISTANCE_METERS ** 2
+            self.ROI_SETTINGS = read_roi_settings(config)
             self.CAMERA_INDEX = config.getint('headlamp_settings', 'camera_index', fallback=0)
             Logger.info(f"{self.name}: Pengaturan Headlamp berhasil dimuat.")
         except Exception as e:
@@ -556,8 +683,10 @@ class ScreenHeadlamp(MDScreen):
             self.MIN_CANDELA_THRESHOLD = 12000.0
             self.MAX_DEVIATION_RIGHT_DEG, self.MAX_DEVIATION_LEFT_DEG = 0.57, 1.15
             self.MAX_VERTICAL_DEVIATION_PERCENT = 1.3
-            self.LUX_TO_CANDELA_FACTOR = self.TEST_DISTANCE_METERS ** 2
+            self.ROI_SETTINGS = dict(DEFAULT_ROI_SETTINGS)
+            self.CAMERA_INDEX = 0
 
+        self.current_saturated = False
         Clock.schedule_once(self.delayed_init, 1)
 
     def delayed_init(self, dt):
@@ -592,11 +721,11 @@ class ScreenHeadlamp(MDScreen):
         """Dipanggil saat layar ditampilkan."""
         try:
             config.read(config_full_path)
-            self.INTENSITY_SLOPE = config.getfloat('camera_calibration', 'intensity_slope')
-            self.INTENSITY_INTERCEPT = config.getfloat('camera_calibration', 'intensity_intercept')
+            self.INTENSITY_CAL = read_intensity_calibration(config)
             self.CAMERA_EXPOSURE = config.getfloat('camera_calibration', 'exposure', fallback=-4)
-        except Exception:
-            self.INTENSITY_SLOPE, self.INTENSITY_INTERCEPT, self.CAMERA_EXPOSURE = 1.0, 0.0, -4
+        except Exception as e:
+            Logger.error(f"{self.name}: Kalibrasi intensitas tidak valid, memakai default - {e}")
+            self.INTENSITY_CAL, self.CAMERA_EXPOSURE = dict(DEFAULT_INTENSITY_CAL), -4
         try:
             self.ids.lb_no_antrian.text = str(dt_no_antri)
             self.ids.lb_no_pol.text = str(dt_no_pol)
@@ -711,7 +840,12 @@ class ScreenHeadlamp(MDScreen):
     def _finish_test(self):
         if self.countdown_event: self.countdown_event.cancel(); self.countdown_event = None
         key = f"{self.test_beam}_{self.test_side}"
-        
+
+        # Kamera jenuh -> hanya peringatan; hasil tetap dicatat
+        if self.current_saturated:
+            toast("Peringatan: kamera jenuh, nilai daya bisa tidak akurat. Pertimbangkan turunkan exposure.", duration=5)
+            Logger.warning(f"{self.name}: Hasil {key} dicatat saat kamera jenuh.")
+
         # PERBAIKAN: Panggil fungsi baru untuk mendapatkan semua status
         intensity_flag, deviation_flag, overall_status = self._calculate_pass_fail(
             self.current_cd, self.current_dev_h, self.current_dev_v, self.test_side)
@@ -735,6 +869,10 @@ class ScreenHeadlamp(MDScreen):
         if not self.capture.isOpened(): toast("Error: Tidak dapat membuka kamera."); self.capture = None; return
         self.capture.set(cv2.CAP_PROP_FRAME_WIDTH, self.CAM_WIDTH)
         self.capture.set(cv2.CAP_PROP_FRAME_HEIGHT, self.CAM_HEIGHT)
+        # Pengaturan kamera disamakan dengan halaman Kalibrasi agar nilai piksel sebanding
+        self.capture.set(cv2.CAP_PROP_AUTOFOCUS, 0)
+        self.capture.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0)
+        self.capture.set(cv2.CAP_PROP_AUTO_WB, 0)
         self.capture.set(cv2.CAP_PROP_EXPOSURE, self.CAMERA_EXPOSURE)
         self.camera_event = Clock.schedule_interval(self.update_camera_feed, 1.0 / 30.0)
         self.camera_is_on = True
@@ -755,11 +893,8 @@ class ScreenHeadlamp(MDScreen):
         texture.blit_buffer(buf, colorfmt='bgr', bufferfmt='ubyte')
         self.ids.camera_view.texture = texture
 
-    def convert_pixel_to_lux(self, pixel_value):
-        return max(0, (self.INTENSITY_SLOPE * pixel_value) + self.INTENSITY_INTERCEPT)
-
-    def convert_lux_to_candela(self, lux_value):
-        return lux_value * self.LUX_TO_CANDELA_FACTOR
+    def convert_pixel_to_candela(self, pixel_value):
+        return pixel_to_candela(self.INTENSITY_CAL, pixel_value)
 
     # def analyze_frame(self, frame):
     #     gray_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -771,7 +906,7 @@ class ScreenHeadlamp(MDScreen):
     #     roi_gray = gray_frame[roi_y : roi_y + roi_size, roi_x : roi_x + roi_size]
     #     if roi_gray.size > 0:
     #         mean_pixel_val = cv2.mean(roi_gray)[0]
-    #         self.current_cd = self.convert_lux_to_candela(self.convert_pixel_to_lux(mean_pixel_val))
+    #         self.current_cd = self.convert_pixel_to_candela(mean_pixel_val)
     #         self.current_dev_h = (beam_center_x - self.REF_POINT_X) / self.PIXELS_PER_DEGREE_HORIZONTAL
     #         pixel_dev_y = self.REF_POINT_Y - beam_center_y
     #         dev_in_mm = pixel_dev_y * self.MM_PER_PIXEL_VERTICAL
@@ -785,51 +920,19 @@ class ScreenHeadlamp(MDScreen):
         gray_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         display_frame = frame
 
-        (frame_height, frame_width) = frame.shape[:2]
-        
-        search_roi_width = 450  # Misal: Lebar 300 piksel
-        search_roi_height = 250 # Misal: Tinggi 200 piksel
-        
-        # Hitung koordinat x, y untuk ROI agar tetap di tengah
-        roi_x = int((frame_width / 2) - (search_roi_width / 2))
-        roi_y = int((frame_height / 2) - (search_roi_height / 2))
-
-        # 2. Ambil hanya bagian ROI dari frame grayscale
-        #    Pastikan ROI tidak keluar dari batas frame
-        roi_x = max(0, roi_x)
-        roi_y = max(0, roi_y)
-        search_roi_gray = gray_frame[roi_y : min(roi_y + search_roi_height, frame_height), 
-                                     roi_x : min(roi_x + search_roi_width, frame_width)]
-
-        if search_roi_gray.size == 0:
+        # Cara ukur piksel sama persis dengan halaman Kalibrasi (measure_beam_pixel)
+        mean_pixel_val, maxLoc, search_rect = measure_beam_pixel(gray_frame, self.ROI_SETTINGS)
+        if maxLoc is None:
             # Jika ROI gagal dibuat, kembalikan frame asli
-            return frame 
+            return frame
+        beam_center_x, beam_center_y = maxLoc
+        roi_x, roi_y, roi_x2, roi_y2 = search_rect
 
-        # 3. Cari titik terterang (maxLoc) HANYA di dalam ROI
-        (_minVal, _maxVal, _minLoc, maxLoc_relative) = cv2.minMaxLoc(search_roi_gray)
-        
-        # 4. Konversi koordinat maxLoc_relative (relatif terhadap ROI) 
-        #    ke koordinat global (relatif terhadap frame utama)
-        beam_center_x = maxLoc_relative[0] + roi_x
-        beam_center_y = maxLoc_relative[1] + roi_y
-        
-        # Simpan koordinat global untuk menggambar lingkaran
-        maxLoc = (beam_center_x, beam_center_y) 
-        
-        # --- PERUBAHAN SELESAI ---
+        self.current_saturated = mean_pixel_val is not None and mean_pixel_val >= PIXEL_SATURATION_LEVEL
 
-        # Kode selanjutnya (untuk averaging) tetap sama,
-        # tapi sekarang 'beam_center_x/y' sudah dibatasi oleh ROI di atas.
-        roi_size = 50 # Ini adalah kotak untuk averaging (tetap kotak kecil)
-        roi_x_avg, roi_y_avg = max(0, beam_center_x - roi_size // 2), max(0, beam_center_y - roi_size // 2)
-        
-        # Ambil ROI rata-rata dari frame global
-        roi_gray = gray_frame[roi_y_avg : roi_y_avg + roi_size, roi_x_avg : roi_x_avg + roi_size]
-        
-        if roi_gray.size > 0:
-            mean_pixel_val = cv2.mean(roi_gray)[0]
-            self.current_cd = self.convert_lux_to_candela(self.convert_pixel_to_lux(mean_pixel_val))
-            
+        if mean_pixel_val is not None:
+            self.current_cd = self.convert_pixel_to_candela(mean_pixel_val)
+
             # Hitung deviasi berdasarkan 'beam_center_x/y' yang sudah terbatas
             self.current_dev_h = (beam_center_x - self.REF_POINT_X) / self.PIXELS_PER_DEGREE_HORIZONTAL
             pixel_dev_y = self.REF_POINT_Y - beam_center_y
@@ -844,11 +947,14 @@ class ScreenHeadlamp(MDScreen):
 
         # --- TAMBAHAN VISUALISASI ---
         # 5. Gambar kotak ROI pencarian (kotak hijau persegi panjang)
-        cv2.rectangle(display_frame, (roi_x, roi_y), (roi_x + search_roi_width, roi_y + search_roi_height), (0, 255, 0), 2)
+        cv2.rectangle(display_frame, (roi_x, roi_y), (roi_x2, roi_y2), (0, 255, 0), 2)
         # --- AKHIR TAMBAHAN ---
         
         cv2.putText(display_frame, f"Daya: {self.current_cd:.0f} cd", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0,255,255), 2)
-        
+        if self.current_saturated:
+            cv2.putText(display_frame, "KAMERA JENUH - turunkan exposure", (10, 60),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+
         return display_frame
 
     # PERBAIKAN: Fungsi ini sekarang hanya menghitung dan mengembalikan flag
@@ -862,9 +968,9 @@ class ScreenHeadlamp(MDScreen):
         elif side == 'kanan' and abs(dev_h) <= self.MAX_DEVIATION_RIGHT_DEG:
             horizontal_pass = True
             
-        vertical_pass = abs(dev_v) <= self.MAX_VERTICAL_DEVIATION_PERCENT
-        
-        deviation_pass = horizontal_pass and vertical_pass
+        # Penyimpangan vertikal (dev_v) hanya informasi, TIDAK ikut penilaian:
+        # aturan pengujian hanya menilai penyimpangan kiri/kanan.
+        deviation_pass = horizontal_pass
         overall_status = intensity_pass and deviation_pass
 
         return (1 if intensity_pass else 0, 
@@ -1030,8 +1136,6 @@ class ScreenHeadlamp(MDScreen):
             pdf.cell(ln=1, h=6.0, align='L', w=0,
                      txt=f"Ambang Batas : Daya Min {self.MIN_CANDELA_THRESHOLD:.0f} Cd | "
                          f"Deviasi H Kiri Maks {self.MAX_DEVIATION_LEFT_DEG}° / Kanan Maks {self.MAX_DEVIATION_RIGHT_DEG}°", border=0)
-            pdf.cell(ln=1, h=6.0, align='L', w=0,
-                     txt=f"Deviasi V Maks {self.MAX_VERTICAL_DEVIATION_PERCENT}%", border=0)
             pdf.set_font('Arial', '', 12.0)
             pdf.cell(ln=1, h=8.0, align='L', w=0, txt=f"Petugas : {dt_user}", border=0)
             pdf.set_font('Arial', 'B', 12.0)
@@ -1075,12 +1179,14 @@ class ScreenCalibration(MDScreen):
         self.camera_event = None
         self.camera_is_on = False
         self.calibration_data = []
-        self.current_max_val = 0
-        
+        self.current_max_val = None
+        # Riwayat piksel beberapa frame terakhir (~0,5 detik) supaya nilai yang dicatat stabil
+        self.pixel_history = deque(maxlen=15)
+
         # Nilai kalibrasi default
-        self.INTENSITY_SLOPE = 1.0
-        self.INTENSITY_INTERCEPT = 0.0
-        
+        self.INTENSITY_CAL = dict(DEFAULT_INTENSITY_CAL)
+        self.ROI_SETTINGS = dict(DEFAULT_ROI_SETTINGS)
+
         Clock.schedule_once(self.delayed_init, 1)
 
     def delayed_init(self, dt):
@@ -1123,9 +1229,9 @@ class ScreenCalibration(MDScreen):
             self.capture = None
             return
             
-        # Atur properti kamera
-        self.capture.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-        self.capture.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        # Atur properti kamera (resolusi sama dengan halaman pengujian)
+        self.capture.set(cv2.CAP_PROP_FRAME_WIDTH, local_config.getint('headlamp_settings', 'camera_width', fallback=640))
+        self.capture.set(cv2.CAP_PROP_FRAME_HEIGHT, local_config.getint('headlamp_settings', 'camera_height', fallback=480))
         self.capture.set(cv2.CAP_PROP_AUTOFOCUS, 0)
         self.capture.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0) 
         self.capture.set(cv2.CAP_PROP_AUTO_WB, 0) 
@@ -1150,9 +1256,39 @@ class ScreenCalibration(MDScreen):
 
     def on_exposure_change(self, value):
         """Dipanggil saat slider exposure diubah."""
+        self.ids.exposure_label.text = f"Exposure: {int(value)}"
         if self.capture and self.camera_is_on:
             self.capture.set(cv2.CAP_PROP_EXPOSURE, value)
-            self.ids.exposure_label.text = f"Exposure: {int(value)}"
+        # Nilai mentah ikut berubah saat exposure berubah -> data yang sudah dicatat tidak berlaku lagi
+        self.pixel_history.clear()
+        if self.calibration_data:
+            self.calibration_data = []
+            self.ids.data_log.text = ""
+            toast("Exposure berubah: data kalibrasi yang belum disimpan dibersihkan, silakan input ulang.")
+
+    def save_exposure(self):
+        """Menyimpan nilai exposure slider ke config.ini [camera_calibration] exposure."""
+        try:
+            exposure = int(self.ids.exposure_slider.value)
+            local_config = configparser.ConfigParser()
+            local_config.read(config_full_path)
+            if not local_config.has_section('camera_calibration'):
+                local_config.add_section('camera_calibration')
+            old_exposure = local_config.getfloat('camera_calibration', 'exposure', fallback=None)
+            local_config.set('camera_calibration', 'exposure', str(exposure))
+            with open(config_full_path, 'w') as configfile:
+                local_config.write(configfile)
+
+            Logger.info(f"{self.name}: Exposure disimpan: {old_exposure} -> {exposure}")
+            if old_exposure is not None and int(old_exposure) != exposure:
+                toast(f"Exposure {exposure} disimpan. Kalibrasi candela perlu diulang di exposure ini.", duration=4)
+            else:
+                toast(f"Exposure {exposure} disimpan.")
+        except PermissionError:
+            toast("Gagal menyimpan: Izin ditolak. Coba jalankan sebagai administrator.")
+        except Exception as e:
+            toast(f"Gagal menyimpan exposure: {e}")
+            Logger.error(f"{self.name}: Gagal simpan exposure - {e}")
             
     def update_camera_feed(self, dt):
         """Membaca frame dari kamera, memprosesnya, dan menampilkannya di UI."""
@@ -1173,84 +1309,154 @@ class ScreenCalibration(MDScreen):
         self.ids.camera_view.texture = texture
 
     def load_calibration_values(self):
-        """Memuat nilai slope dan intercept dari config.ini."""
+        """Memuat kalibrasi intensitas dan exposure dari config.ini."""
         try:
             config.read(config_full_path)
-            self.INTENSITY_SLOPE = float(config.get('camera_calibration', 'intensity_slope'))
-            self.INTENSITY_INTERCEPT = float(config.get('camera_calibration', 'intensity_intercept'))
+            self.INTENSITY_CAL = read_intensity_calibration(config)
             toast("Konfigurasi kalibrasi dimuat.")
-            Logger.info(f"{self.name}: Kalibrasi dimuat: Slope={self.INTENSITY_SLOPE}, Intercept={self.INTENSITY_INTERCEPT}")
-        except (configparser.NoSectionError, configparser.NoOptionError):
-            Logger.warning(f"{self.name}: Sesi [camera_calibration] tidak ditemukan. Menggunakan nilai default.")
-            self.INTENSITY_SLOPE = 1.0
-            self.INTENSITY_INTERCEPT = 0.0
-
-    def convert_pixel_to_lux(self, pixel_value):
-        """Mengonversi nilai piksel ke lux menggunakan slope dan intercept saat ini."""
-        return max(0, (self.INTENSITY_SLOPE * pixel_value) + self.INTENSITY_INTERCEPT)
-
-    def analyze_frame_for_calibration(self, frame):
-        """Menganalisis frame di area tengah untuk mendapatkan nilai piksel dan visualisasi."""
-        (frame_height, frame_width) = frame.shape[:2]
-        roi_size = 250  # Ukuran kotak ROI (200x200 piksel)
-        
-        roi_x = int((frame_width / 2) - (roi_size / 2))
-        roi_y = int((frame_height / 2) - (roi_size / 2))
-
-        gray_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        roi_gray = gray_frame[roi_y : roi_y + roi_size, roi_x : roi_x + roi_size]
-
-        mean_val = cv2.mean(roi_gray)[0] 
-        self.current_max_val = int(mean_val)
-
-        calibrated_lux = self.convert_pixel_to_lux(self.current_max_val)
+            Logger.info(f"{self.name}: Kalibrasi dimuat: {self.INTENSITY_CAL}")
+        except Exception as e:
+            Logger.warning(f"{self.name}: Kalibrasi [camera_calibration] tidak valid ({e}). Menggunakan nilai default.")
+            self.INTENSITY_CAL = dict(DEFAULT_INTENSITY_CAL)
 
         try:
-            self.ids.live_pixel_value.text = f"Nilai Piksel Mentah: [b]{self.current_max_val}[/b]"
-            self.ids.calibrated_lux_value.text = f"Lux Terkalibrasi: [b]{calibrated_lux:.2f} lx[/b]"
+            self.ROI_SETTINGS = read_roi_settings(config)
+        except Exception as e:
+            Logger.warning(f"{self.name}: Ukuran ROI tidak valid ({e}). Menggunakan nilai default.")
+            self.ROI_SETTINGS = dict(DEFAULT_ROI_SETTINGS)
+        self.pixel_history.clear()
+
+        # Exposure mengikuti nilai tersimpan, supaya kondisi kamera sama dengan kalibrasi sebelumnya
+        try:
+            saved_exposure = config.getfloat('camera_calibration', 'exposure', fallback=-4)
+            self.ids.exposure_slider.value = saved_exposure
+            self.ids.exposure_label.text = f"Exposure: {int(saved_exposure)}"
+        except Exception as e:
+            Logger.warning(f"{self.name}: Gagal memuat exposure - {e}")
+
+        self.show_calibration_summary(self.INTENSITY_CAL.get('points'))
+
+    def show_calibration_summary(self, points):
+        """Menampilkan ringkasan kalibrasi aktif di panel kanan."""
+        try:
+            if points:
+                self.ids.result_slope.text = f"Kalibrasi tersimpan: [b]{len(points)} titik[/b]"
+                self.ids.result_intercept.text = "\n".join(
+                    f"{format_cd(cd)} cd" for _px, cd in points)
+            else:
+                self.ids.result_slope.text = "Kalibrasi tersimpan: - (format lama)"
+                self.ids.result_intercept.text = ""
+        except KeyError:
+            pass
+
+    def convert_pixel_to_candela(self, pixel_value):
+        """Mengonversi nilai piksel ke candela menggunakan kalibrasi saat ini."""
+        return pixel_to_candela(self.INTENSITY_CAL, pixel_value)
+
+    def get_display_calibration(self):
+        """Kalibrasi untuk tampilan live. Data baru langsung dipakai (sebelum disimpan),
+        sehingga lampu yang baru dicatat langsung terbaca sesuai nilai kalibratornya:
+          - >= 2 titik baru : tabel titik baru
+          - 1 titik baru    : skala lurus dari 0 melewati titik itu (cd = piksel x cd0/piksel0)
+          - belum ada       : kalibrasi tersimpan
+        Mengembalikan (cal, is_preview)."""
+        pending = normalize_calibration_points(self.calibration_data)
+        if len(pending) >= 2:
+            return {'points': pending, 'slope': None, 'intercept': None}, True
+        if len(pending) == 1 and pending[0][0] > 0:
+            px0, cd0 = pending[0]
+            return {'points': None, 'slope': cd0 / px0, 'intercept': 0.0}, True
+        return self.INTENSITY_CAL, False
+
+    def analyze_frame_for_calibration(self, frame):
+        """Mengukur piksel dengan cara yang SAMA seperti halaman pengujian."""
+        gray_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        mean_pixel, beam_center, search_rect = measure_beam_pixel(gray_frame, self.ROI_SETTINGS)
+
+        if mean_pixel is not None:
+            self.pixel_history.append(mean_pixel)
+            # Nilai stabil = rata-rata beberapa frame terakhir
+            self.current_max_val = sum(self.pixel_history) / len(self.pixel_history)
+        else:
+            self.current_max_val = None
+
+        try:
+            # Tampilan hanya candela hasil baca kamera (nilai mentah tidak ditampilkan)
+            if self.current_max_val is None:
+                self.ids.calibrated_cd_value.text = "- cd"
+            elif self.current_max_val >= PIXEL_SATURATION_LEVEL:
+                self.ids.calibrated_cd_value.text = "[color=#FF2A2A]KAMERA JENUH - turunkan exposure[/color]"
+            else:
+                cal, _is_preview = self.get_display_calibration()
+                calibrated_cd = pixel_to_candela(cal, self.current_max_val)
+                self.ids.calibrated_cd_value.text = f"[b]{format_cd(calibrated_cd)} cd[/b]"
         except KeyError:
             pass # Mencegah error jika UI belum sepenuhnya dimuat
 
-        # Gambar kotak ROI untuk visualisasi
-        cv2.rectangle(frame, (roi_x, roi_y), (roi_x + roi_size, roi_y + roi_size), (0, 255, 0), 2)
+        # Visualisasi: kotak pencarian dan titik terterang (sama seperti halaman pengujian)
+        x1, y1, x2, y2 = search_rect
+        cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
+        if beam_center is not None:
+            cv2.circle(frame, beam_center, 15, (0, 255, 0), 2)
         return frame
 
     def add_data_point(self):
-        """Menambahkan titik data baru untuk kalibrasi ulang."""
+        """Mencatat pasangan (piksel kamera saat ini, candela dari kalibrator)."""
         try:
-            lux_from_meter = float(self.ids.lux_meter_input.text)
-            pixel_value = self.current_max_val
-            self.calibration_data.append((pixel_value, lux_from_meter))
-            
-            log_entry = f"Data-{len(self.calibration_data)}: (Piksel: {pixel_value}, Lux: {lux_from_meter})\n"
+            # Candela selalu bilangan bulat; titik/koma dianggap pemisah ribuan ("8.000" = 8000)
+            cd_from_calibrator = float(self.ids.candela_input.text.strip().replace('.', '').replace(',', ''))
+        except ValueError:
+            toast("Input nilai candela harus berupa angka!")
+            return
+
+        try:
+            if cd_from_calibrator <= 0:
+                toast("Nilai candela harus lebih dari 0!")
+                return
+            if self.current_max_val is None:
+                toast("Nilai piksel belum terbaca dari kamera.")
+                return
+            if self.current_max_val >= PIXEL_SATURATION_LEVEL:
+                toast("Kamera jenuh! Turunkan exposure lalu ulangi semua titik.")
+                return
+
+            pixel_value = round(self.current_max_val, 1)
+            self.calibration_data.append((pixel_value, cd_from_calibrator))
+
+            log_entry = f"Data-{len(self.calibration_data)}: {format_cd(cd_from_calibrator)} cd dicatat\n"
             self.ids.data_log.text += log_entry
             toast(f"Data ke-{len(self.calibration_data)} ditambahkan.")
-            self.ids.lux_meter_input.text = ""
-        except ValueError:
-            toast("Input dari Luxmeter harus berupa angka!")
+            self.ids.candela_input.text = ""
         except Exception as e:
             toast(f"Error: {e}")
 
     def clear_data(self):
-        """Membersihkan data kalibrasi yang sudah diinput."""
+        """Membersihkan data kalibrasi yang sudah diinput (kalibrasi tersimpan tidak berubah)."""
         self.calibration_data = []
         try:
             self.ids.data_log.text = ""
-            self.ids.lux_meter_input.text = ""
-            self.ids.result_slope.text = "Hasil Slope: -"
-            self.ids.result_intercept.text = "Hasil Intercept: -"
+            self.ids.candela_input.text = ""
             toast("Data dibersihkan.")
         except KeyError:
             pass
 
     def calculate_and_save(self):
-        if len(self.calibration_data) < 2:
-            toast("Data tidak cukup! Kumpulkan minimal 2 titik data.")
+        points = normalize_calibration_points(self.calibration_data)
+        if len(points) < 2:
+            toast("Data tidak cukup! Kumpulkan minimal 2 titik dengan nilai piksel berbeda.")
             return
 
+        # Lampu lebih terang (piksel lebih tinggi) harus bernilai candela lebih tinggi
+        for (px0, cd0), (px1, cd1) in zip(points, points[1:]):
+            if cd1 <= cd0:
+                toast(f"Data tidak konsisten: lampu {format_cd(cd1)} cd terbaca lebih terang dari "
+                      f"{format_cd(cd0)} cd. Bersihkan data lalu ulangi.", duration=5)
+                return
+
         try:
-            x_values = np.array([item[0] for item in self.calibration_data])
-            y_values = np.array([item[1] for item in self.calibration_data])
+            # Slope/intercept tetap disimpan sebagai informasi & cadangan format lama
+            x_values = np.array([p[0] for p in points])
+            y_values = np.array([p[1] for p in points])
             slope, intercept = np.polyfit(x_values, y_values, 1)
 
             # Buat objek ConfigParser BARU untuk memastikan tidak ada data lama
@@ -1259,24 +1465,24 @@ class ScreenCalibration(MDScreen):
 
             if not local_config.has_section('camera_calibration'):
                 local_config.add_section('camera_calibration')
-            
+
             # Atur nilai baru
+            write_calibration_points(local_config, points)  # [kalibrasi_candela] <cd> = <piksel>
             local_config.set('camera_calibration', 'intensity_slope', str(slope))
             local_config.set('camera_calibration', 'intensity_intercept', str(intercept))
-            current_exposure = self.ids.exposure_slider.value
+            local_config.set('camera_calibration', 'intensity_unit', 'candela')
+            current_exposure = int(self.ids.exposure_slider.value)
             local_config.set('camera_calibration', 'exposure', str(current_exposure))
 
             # Tulis kembali seluruh konfigurasi ke file
             with open(config_full_path, 'w') as configfile:
                 local_config.write(configfile)
-            
+
             # Perbarui nilai internal dan UI
-            self.INTENSITY_SLOPE = slope
-            self.INTENSITY_INTERCEPT = intercept
-            self.ids.result_slope.text = f"Hasil Slope: [b]{slope:.4f}[/b]"
-            self.ids.result_intercept.text = f"Hasil Intercept: [b]{intercept:.4f}[/b]"
-            
-            toast("Kalibrasi baru berhasil disimpan!", duration=3)
+            self.INTENSITY_CAL = {'points': points, 'slope': None, 'intercept': None}
+            self.show_calibration_summary(points)
+
+            toast(f"Kalibrasi {len(points)} titik berhasil disimpan!", duration=3)
 
         except PermissionError:
             toast("Gagal menyimpan: Izin ditolak. Coba jalankan sebagai administrator.")
@@ -1291,7 +1497,79 @@ class ScreenCalibration(MDScreen):
 class RootScreen(ScreenManager):
     pass
 
+# ------------------------------------------------------------------
+# Logo perusahaan (pengganti logo TRB) diambil dari database: web_sistem.logo_company (MEDIUMBLOB).
+# Disimpan sebagai cache di %LOCALAPPDATA% supaya tetap tampil saat database tidak bisa diakses.
+# Kalau database & cache tidak ada, pakai logo bawaan assets/images/logo-trb.png.
+# ------------------------------------------------------------------
+LOGO_COMPANY_DEFAULT = 'assets/images/logo-trb.png'
+LOGO_COMPANY_CACHE_DIR = os.path.join(os.getenv('LOCALAPPDATA') or application_path, 'VIIMS-HeadLampMeter', 'logo')
+
+def _logo_image_ext(data):
+    if data[:8] == b'\x89PNG\r\n\x1a\n':
+        return '.png'
+    if data[:3] == b'\xff\xd8\xff':
+        return '.jpg'
+    return None
+
+def get_cached_logo_company():
+    """Path logo cache terbaru, atau None kalau belum ada."""
+    try:
+        files = [os.path.join(LOGO_COMPANY_CACHE_DIR, f) for f in os.listdir(LOGO_COMPANY_CACHE_DIR)
+                 if f.startswith('logo_company_')]
+        return max(files, key=os.path.getmtime) if files else None
+    except OSError:
+        return None
+
+def fetch_logo_company():
+    """Ambil logo dari database lalu simpan ke cache. Return path file, atau None kalau gagal/kosong."""
+    conn = None
+    try:
+        conn = mysql.connector.connect(host=DB_HOST, user=DB_USER, password=DB_PASSWORD, database=DB_NAME, connection_timeout=5)
+        cursor = conn.cursor()
+        cursor.execute("SELECT logo_company FROM web_sistem WHERE logo_company IS NOT NULL ORDER BY id LIMIT 1")
+        row = cursor.fetchone()
+        if not row or not row[0]:
+            Logger.info("Logo: web_sistem.logo_company kosong, pakai logo bawaan.")
+            return None
+        data = bytes(row[0])
+        ext = _logo_image_ext(data)
+        if ext is None:
+            Logger.warning("Logo: isi web_sistem.logo_company bukan PNG/JPG, diabaikan.")
+            return None
+
+        # Nama file memakai hash isi gambar: kalau logo di database diganti, path berubah
+        # sehingga Kivy tidak menampilkan gambar lama dari cache-nya.
+        os.makedirs(LOGO_COMPANY_CACHE_DIR, exist_ok=True)
+        path = os.path.join(LOGO_COMPANY_CACHE_DIR, f"logo_company_{hashlib.md5(data).hexdigest()[:12]}{ext}")
+        if not os.path.exists(path):
+            tmp = path + '.tmp'
+            with open(tmp, 'wb') as f:
+                f.write(data)
+            os.replace(tmp, path)
+        os.utime(path, None)
+        for f in os.listdir(LOGO_COMPANY_CACHE_DIR):
+            old = os.path.join(LOGO_COMPANY_CACHE_DIR, f)
+            if f.startswith('logo_company_') and old != path:
+                try:
+                    os.remove(old)
+                except OSError:
+                    pass
+        return path
+    except Exception as e:
+        Logger.warning(f"Logo: gagal ambil logo dari database ({e}), pakai cache/bawaan.")
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
 class HeadlampmeterApp(MDApp):
+    # Dipakai di semua file .kv: source: app.logo_company
+    logo_company = StringProperty(LOGO_COMPANY_DEFAULT)
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         Window.bind(on_resize=self.on_window_resize)
@@ -1303,6 +1581,11 @@ class HeadlampmeterApp(MDApp):
         self.theme_cls.accent_palette = "Blue"
         self.theme_cls.theme_style = "Light"
         self.icon = 'assets/images/logo-hlslwt-app.png'
+
+        # Tampilkan logo cache dulu (kalau ada), lalu perbarui dari database di background
+        # supaya aplikasi tidak menunggu koneksi database saat dibuka.
+        self.logo_company = get_cached_logo_company() or LOGO_COMPANY_DEFAULT
+        threading.Thread(target=self._load_logo_company, daemon=True).start()
         window_size_y = Window.size[0]
         window_size_x = Window.size[1]
         self.set_dynamic_fonts(Window.size)
@@ -1358,6 +1641,11 @@ class HeadlampmeterApp(MDApp):
         Window.fullscreen = 'auto'
         Builder.load_file('main.kv')
         return RootScreen()
+
+    def _load_logo_company(self):
+        path = fetch_logo_company()
+        if path:
+            Clock.schedule_once(lambda dt: setattr(self, 'logo_company', path))
 
     def on_window_resize(self, window, width, height):
         Logger.info(f"Window size: {width}x{height}")
