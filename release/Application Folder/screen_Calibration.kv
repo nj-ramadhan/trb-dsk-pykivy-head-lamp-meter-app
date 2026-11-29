@@ -15,7 +15,7 @@
                     
             Image:
                 id: logo
-                source:'assets/images/logo-trb.png'
+                source: app.logo_company
                 size_hint_x: 0.15
                 allow_stretch: True 
 
@@ -109,17 +109,19 @@
                         size_hint_y: 0.2
                         padding: "10dp"
                         md_bg_color: app.theme_cls.colors['Gray']['700']
+                        # Nilai piksel mentah disembunyikan (tetap disimpan di config.ini)
                         MDLabel:
                             id: live_pixel_value
-                            text: "Nilai Piksel Mentah: -"
-                            halign: "center"
-                            font_style: "H6"
+                            text: ""
+                            opacity: 0
+                            size_hint_y: None
+                            height: 0
                             markup: True
                         MDLabel:
-                            id: calibrated_lux_value
-                            text: "Lux Terkalibrasi: - lx"
+                            id: calibrated_cd_value
+                            text: "- cd"
                             halign: "center"
-                            font_style: "H5"
+                            font_style: "H4"
                             bold: True
                             theme_text_color: "Primary"
                             markup: True
@@ -150,16 +152,28 @@
                             value: -4
                             step: 1
                             on_value: root.on_exposure_change(self.value)
+                        # Simpan exposure ke config.ini (dipakai juga di halaman Pengujian)
+                        MDRectangleFlatIconButton:
+                            icon: "content-save"
+                            text: "Simpan Exposure"
+                            theme_text_color: "Custom"
+                            text_color: "#FFFFFF"
+                            md_bg_color: "#4471C4"
+                            on_press: root.save_exposure()
                         MDLabel:
                             text: "Input Data Kalibrasi"
                             font_style: "H6"
                             halign: "center"
                         MDTextField:
-                            id: lux_meter_input
-                            hint_text: "Masukkan Nilai dari Luxmeter"
+                            id: candela_input
+                            hint_text: "Masukkan Nilai Candela dari Kalibrator"
                             helper_text_mode: "on_focus"
                             mode: "rectangle"
-                        
+                            # Hanya angka bulat (tanpa titik ribuan), agar "8.000" tidak terbaca 8
+                            input_filter: "int"
+                            text_color_normal: 0, 0, 0, 1
+                            text_color_focus: 0, 0, 0, 1
+
                         # Tombol Tambah Data
                         MDRectangleFlatIconButton:
                             icon: "plus"
@@ -200,14 +214,17 @@
 
                         MDLabel:
                             id: result_slope
-                            text: "Hasil Slope: -"
+                            text: "Kalibrasi tersimpan: -"
                             font_style: "Body1"
                             markup: True
+                        # Daftar titik tersimpan (candela saja), satu per baris
                         MDLabel:
                             id: result_intercept
-                            text: "Hasil Intercept: -"
-                            font_style: "Body1"
+                            text: ""
+                            font_style: "Caption"
                             markup: True
+                            size_hint_y: None
+                            height: self.texture_size[1]
                             
                     # Tombol Kembali
                     MDRectangleFlatIconButton:

@@ -1,5 +1,6 @@
 import datetime
 import os, sys, time
+import shutil
 import bisect
 from collections import deque
 import ssl
@@ -61,7 +62,19 @@ colors = {
 }
 
 config_name = 'config.ini'
-config_full_path = os.path.join(application_path, config_name)
+# Template config ikut terpasang di samping .exe (folder instalasi, mis. Program Files).
+# Folder itu tidak bisa ditulis user biasa, jadi config yang dipakai & diubah saat aplikasi
+# berjalan (kalibrasi candela, exposure) disimpan di %LOCALAPPDATA%\VIIMS-HeadLampMeter.
+# Sama seperti aplikasi Diesel Opacity Meter. Update installer tidak menimpa kalibrasi.
+default_config_path = os.path.join(application_path, config_name)
+
+user_data_dir = os.path.join(os.getenv('LOCALAPPDATA') or os.path.expanduser('~'), 'VIIMS-HeadLampMeter')
+os.makedirs(user_data_dir, exist_ok=True)
+config_full_path = os.path.join(user_data_dir, config_name)
+
+if not os.path.exists(config_full_path) and os.path.exists(default_config_path):
+    shutil.copyfile(default_config_path, config_full_path)
+
 config = configparser.ConfigParser()
 config.read(config_full_path)
 
